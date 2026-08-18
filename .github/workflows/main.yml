@@ -2,29 +2,32 @@
 # Music Player — GitHub Actions Build Pipeline
 #
 # Produces on every push to main / on tag:
-#   ✅ app.zip   — web build (deploy anywhere)
-#   ✅ app.apk   — Android APK via Bubblewrap TWA
-#   ✅ app.ipa   — iOS IPA (PWA packaged, requires macOS runner + certs)
+#   app.zip   — web build (deploy anywhere)
+#   app.apk   — Android APK via Bubblewrap TWA
+#   app.ipa   — iOS IPA (PWA shell, sideloadable)
 #
 # Required GitHub Secrets (Settings → Secrets → Actions):
 #   GOOGLE_API_KEY            — YouTube Data API v3 key
-#   VITE_SUPABASE_URL         — Supabase project URL (optional)
+#   VITE_SUPABASE_URL         — Supabase URL (optional)
 #   VITE_SUPABASE_PUBLISHABLE_KEY — Supabase anon key (optional)
 #
-# For APK signing add:
+# For signed APK add:
 #   ANDROID_KEYSTORE_BASE64   — base64-encoded .jks keystore
 #   ANDROID_KEY_ALIAS         — key alias
 #   ANDROID_STORE_PASSWORD    — store password
 #   ANDROID_KEY_PASSWORD      — key password
-#   TWA_SHA256_FINGERPRINT    — SHA-256 cert fingerprint for assetlinks
+#   TWA_SHA256_FINGERPRINT    — SHA-256 cert fingerprint
 #
-# For IPA signing add:
+# For signed IPA add:
 #   IOS_CERTIFICATE_BASE64    — base64 .p12 cert
 #   IOS_CERTIFICATE_PASSWORD  — .p12 password
 #   IOS_PROVISIONING_PROFILE_BASE64 — base64 .mobileprovision
+#
+# Set the variable APP_URL (Settings → Variables → Actions) to your
+# deployed URL, e.g. https://your-app.pages.dev
 # ─────────────────────────────────────────────────────────────────
 
-name: Build — app.zip / app.apk / app.ipa
+name: Build
 
 on:
   push:
@@ -43,7 +46,7 @@ concurrency:
 # ═══════════════════════════════════════════════════════════════
 jobs:
   build-web:
-    name: 🌐 Build Web (app.zip)
+    name: Build Web (app.zip)
     runs-on: ubuntu-latest
 
     steps:
@@ -70,23 +73,26 @@ jobs:
           NODE_ENV: production
         run: npm run build
 
-      # Patch assetlinks.json with the real fingerprint (if set)
-      - name: Patch assetlinks.json
-        if: ${{ secrets.TWA_SHA256_FINGERPRINT != '' }}
+      - name: Patch assetlinks.json fingerprint
         env:
           FP: ${{ secrets.TWA_SHA256_FINGERPRINT }}
         run: |
-          sed -i "s/REPLACE_WITH_YOUR_SHA256_FINGERPRINT/$FP/" \
-            dist/.well-known/assetlinks.json || true
+          if [ -n "$FP" ]; then
+            sed -i "s/REPLACE_WITH_YOUR_SHA256_FINGERPRINT/$FP/" \
+              dist/.well-known/assetlinks.json || true
+            echo "Fingerprint patched."
+          else
+            echo "TWA_SHA256_FINGERPRINT not set, skipping."
+          fi
 
-      - name: Package → app.zip
+      - name: Package app.zip
         run: |
           cd dist
           zip -r ../app.zip . -x "*.DS_Store"
           cd ..
           echo "app.zip size: $(du -sh app.zip | cut -f1)"
 
-      - name: Upload app.zip artifact
+      - name: Upload app.zip
         uses: actions/upload-artifact@v4
         with:
           name: app-zip
@@ -97,10 +103,9 @@ jobs:
   # JOB 2 — Android APK via Bubblewrap TWA
   # ═══════════════════════════════════════════════════════════════
   build-android:
-    name: 🤖 Build Android APK
+    name: Build Android APK
     runs-on: ubuntu-latest
     needs: build-web
-    # Skip on PR to save minutes
     if: github.event_name != 'pull_request'
 
     steps:
@@ -112,7 +117,7 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Setup Java (for APK signing)
+      - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -124,16 +129,45 @@ jobs:
       - name: Install Bubblewrap CLI
         run: npm install -g @bubblewrap/cli
 
-      - name: Create Bubblewrap project
+      - name: Setup keystore
         env:
-          APP_URL: ${{ vars.APP_URL || 'https://yourapp.example.com' }}
-          TWA_SHA256_FINGERPRINT: ${{ secrets.TWA_SHA256_FINGERPRINT || 'AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:00:11:22:33:44:55:66:77:88:99:00:11:22:33:44:55' }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          mkdir -p twa-build && cd twa-build
-          cat > twa-manifest.json << JSON
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > keystore.jks
+            echo "KEYSTORE_SOURCE=secret" >> $GITHUB_ENV
+          else
+            keytool -genkeypair -v \
+              -keystore keystore.jks \
+              -storepass android \
+              -alias upload \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Debug, OU=Debug, O=Debug, L=Debug, S=Debug, C=US"
+            echo "KEYSTORE_SOURCE=debug" >> $GITHUB_ENV
+          fi
+
+      - name: Create Bubblewrap manifest
+        env:
+          APP_URL: ${{ vars.APP_URL || 'https://example.com' }}
+          TWA_SHA256_FINGERPRINT: ${{ secrets.TWA_SHA256_FINGERPRINT }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ALIAS="${ANDROID_KEY_ALIAS:-upload}"
+          STORE_PASS="${ANDROID_STORE_PASSWORD:-android}"
+          KEY_PASS="${ANDROID_KEY_PASSWORD:-android}"
+          FP="${TWA_SHA256_FINGERPRINT:-AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:00:11:22:33:44:55:66:77:88:99:00:11:22:33:44:55}"
+          HOST="${APP_URL#https://}"
+
+          mkdir -p twa-build
+          cat > twa-build/twa-manifest.json << JSON
           {
             "packageId": "com.yourname.musicplayer",
-            "host": "${APP_URL#https://}",
+            "host": "${HOST}",
             "name": "Music Player",
             "launcherName": "Music Player",
             "display": "standalone",
@@ -146,74 +180,45 @@ jobs:
             "shortcuts": [],
             "signing": {
               "keyFilePath": "../keystore.jks",
-              "storePassword": "${STORE_PASS:-android}",
-              "keyAlias": "${KEY_ALIAS:-upload}",
-              "keyPassword": "${KEY_PASS:-android}"
+              "storePassword": "${STORE_PASS}",
+              "keyAlias": "${ALIAS}",
+              "keyPassword": "${KEY_PASS}"
             },
             "fingerprints": [
-              { "name": "SHA-256", "value": "${TWA_SHA256_FINGERPRINT}" }
+              { "name": "SHA-256", "value": "${FP}" }
             ],
             "webManifestUrl": "${APP_URL}/manifest.json"
           }
           JSON
 
-      - name: Setup keystore (from secret or generate debug)
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'upload' }}
-          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD || 'android' }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || 'android' }}
-        run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > keystore.jks
-            echo "Using release keystore from secret"
-          else
-            keytool -genkeypair -v \
-              -keystore keystore.jks \
-              -storepass android \
-              -alias upload \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Debug, OU=Debug, O=Debug, L=Debug, S=Debug, C=US"
-            echo "Generated debug keystore"
-          fi
-
-      - name: Build APK with Bubblewrap
-        env:
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'upload' }}
-          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD || 'android' }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || 'android' }}
+      - name: Build APK
         run: |
           cd twa-build
           bubblewrap build \
             --manifest twa-manifest.json \
             --skipPwaValidation || true
-          # Find the APK
-          find . -name "*.apk" -exec cp {} ../app.apk \; 2>/dev/null || true
-          # Fallback: create a placeholder if build fails (misconfigured URL)
+          # Find the APK and copy it out
+          find . -name "*.apk" | head -1 | xargs -I{} cp {} ../app.apk 2>/dev/null || true
           if [ ! -f ../app.apk ]; then
-            echo "APK build requires a live HTTPS URL in APP_URL variable." > ../apk-build-note.txt
-            echo "Set vars.APP_URL to your deployed app URL and re-run." >> ../apk-build-note.txt
+            echo "APK build needs a live HTTPS URL set in APP_URL variable." > ../apk-note.txt
+            echo "Go to Settings → Variables → Actions and add APP_URL." >> ../apk-note.txt
           fi
 
-      - name: Upload APK artifact
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: app-apk
           path: |
             app.apk
-            apk-build-note.txt
+            apk-note.txt
           if-no-files-found: warn
           retention-days: 30
 
   # ═══════════════════════════════════════════════════════════════
-  # JOB 3 — iOS IPA (PWA wrapped)
-  # Requires macOS runner + Apple certificates
+  # JOB 3 — iOS IPA (PWA shell)
   # ═══════════════════════════════════════════════════════════════
   build-ios:
-    name: 🍎 Build iOS IPA
+    name: Build iOS IPA
     runs-on: macos-latest
     needs: build-web
     if: github.event_name != 'pull_request'
@@ -222,48 +227,42 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-
-      - name: Download web build artifact
+      - name: Download web build
         uses: actions/download-artifact@v4
         with:
           name: app-zip
           path: .
 
-      - name: Install ios-pwa-wrapper (pwacompat helper)
-        run: npm install -g ios-pwa-wrap 2>/dev/null || true
-
-      # ── Option A: Real signing with Apple certs ──────────────────
       - name: Import Apple certificate
-        if: ${{ secrets.IOS_CERTIFICATE_BASE64 != '' }}
         env:
           CERT_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
           CERT_PASS: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
           PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
         run: |
-          echo "$CERT_BASE64" | base64 --decode > cert.p12
-          echo "$PROFILE_BASE64" | base64 --decode > profile.mobileprovision
-          security create-keychain -p "" build.keychain
-          security import cert.p12 -k build.keychain -P "$CERT_PASS" -A
-          security set-keychain-settings -t 3600 -u build.keychain
-          security list-keychains -s build.keychain
-          security default-keychain -s build.keychain
-          security unlock-keychain -p "" build.keychain
-          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
-          cp profile.mobileprovision ~/Library/MobileDevice/Provisioning\ Profiles/
+          if [ -n "$CERT_BASE64" ]; then
+            echo "$CERT_BASE64" | base64 --decode > cert.p12
+            echo "$PROFILE_BASE64" | base64 --decode > profile.mobileprovision
+            security create-keychain -p "" build.keychain
+            security import cert.p12 -k build.keychain -P "$CERT_PASS" -A
+            security set-keychain-settings -t 3600 -u build.keychain
+            security list-keychains -s build.keychain
+            security default-keychain -s build.keychain
+            security unlock-keychain -p "" build.keychain
+            mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+            cp profile.mobileprovision \
+              ~/Library/MobileDevice/Provisioning\ Profiles/
+            echo "SIGNED=true" >> $GITHUB_ENV
+          else
+            echo "SIGNED=false" >> $GITHUB_ENV
+            echo "No iOS certs found — building unsigned IPA (sideloadable)."
+          fi
 
-      # ── Build the Xcode PWA wrapper project ──────────────────────
-      - name: Create Xcode PWA project
+      - name: Build IPA
         run: |
-          mkdir -p ios-build/MusicPlayer.xcodeproj
-          # Unzip the web build into the app bundle
-          unzip -q app.zip -d ios-build/www
+          mkdir -p Payload/MusicPlayer.app
+          unzip -q app.zip -d Payload/MusicPlayer.app/
 
-          # Write a minimal Info.plist
-          cat > ios-build/Info.plist << 'PLIST'
+          cat > Payload/MusicPlayer.app/Info.plist << 'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -282,30 +281,25 @@ jobs:
           </plist>
           PLIST
 
-          echo "Xcode project scaffold created"
-
-      - name: Create unsigned IPA (PWA shell)
-        run: |
-          # Package the web assets as a distributable PWA IPA (unsigned)
-          mkdir -p Payload/MusicPlayer.app
-          cp -r ios-build/www/* Payload/MusicPlayer.app/ 2>/dev/null || true
-          cp ios-build/Info.plist Payload/MusicPlayer.app/Info.plist
-
           zip -r app.ipa Payload/
           echo "IPA size: $(du -sh app.ipa | cut -f1)"
 
-          # Note if no signing certs
-          if [ ! -f cert.p12 ]; then
-            echo "NOTE: This IPA is unsigned. To install on a real device:" > ipa-note.txt
-            echo "  1. Add IOS_CERTIFICATE_BASE64, IOS_CERTIFICATE_PASSWORD," >> ipa-note.txt
-            echo "     and IOS_PROVISIONING_PROFILE_BASE64 secrets." >> ipa-note.txt
-            echo "  2. For TestFlight distribution, use Xcode Cloud or fastlane." >> ipa-note.txt
-            echo "" >> ipa-note.txt
-            echo "For sideloading (AltStore / Sideloadly), the unsigned IPA works" >> ipa-note.txt
-            echo "with a free Apple Developer account." >> ipa-note.txt
+          if [ "$SIGNED" = "false" ]; then
+            cat > ipa-note.txt << 'NOTE'
+          This IPA is unsigned.
+
+          To install on your iPhone without a paid Apple Developer account:
+            - AltStore: https://altstore.io
+            - Sideloadly: https://sideloadly.io
+
+          To publish on App Store / TestFlight, add these secrets:
+            IOS_CERTIFICATE_BASE64
+            IOS_CERTIFICATE_PASSWORD
+            IOS_PROVISIONING_PROFILE_BASE64
+          NOTE
           fi
 
-      - name: Upload IPA artifact
+      - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
           name: app-ipa
@@ -315,10 +309,10 @@ jobs:
           retention-days: 30
 
   # ═══════════════════════════════════════════════════════════════
-  # JOB 4 — Release: attach all artifacts to GitHub Release
+  # JOB 4 — GitHub Release (only on version tags)
   # ═══════════════════════════════════════════════════════════════
   release:
-    name: 🚀 Publish Release
+    name: Publish Release
     runs-on: ubuntu-latest
     needs: [build-web, build-android, build-ios]
     if: startsWith(github.ref, 'refs/tags/v')
@@ -337,20 +331,19 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
           files: |
             artifacts/app-zip/app.zip
             artifacts/app-apk/app.apk
             artifacts/app-ipa/app.ipa
-          generate_release_notes: true
           body: |
             ## Music Player ${{ github.ref_name }}
 
-            ### Downloads
-            | Platform | File | Notes |
-            |----------|------|-------|
-            | 🌐 Web   | `app.zip` | Unzip and serve with any static host |
-            | 🤖 Android | `app.apk` | Enable "Install from unknown sources" |
-            | 🍎 iOS | `app.ipa` | Sideload via AltStore / Sideloadly |
+            | Platform | File | Instalacja |
+            |----------|------|------------|
+            | 🌐 Web | `app.zip` | Wgraj na Cloudflare Pages / Vercel / Netlify |
+            | 🤖 Android | `app.apk` | Włącz "Nieznane źródła" i zainstaluj |
+            | 🍎 iOS | `app.ipa` | Sideload via AltStore lub Sideloadly |
 
             ### YouTube API
-            Set `GOOGLE_API_KEY` in your deployment environment (see `.env.example`).
+            Ustaw `GOOGLE_API_KEY` w sekretach repozytorium (instrukcja w `.env.example`).
